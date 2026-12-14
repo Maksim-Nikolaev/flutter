@@ -44,6 +44,9 @@ static void notify_display_update(FlDisplayMonitor* self) {
       g_hash_table_insert(self->display_ids_by_monitor, g_object_ref(monitor),
                           GINT_TO_POINTER(display_id));
       self->next_display_id++;
+      g_signal_connect_object(monitor, "notify::refresh-rate",
+                              G_CALLBACK(notify_display_update), self,
+                              G_CONNECT_SWAPPED);
     }
 
     GdkRectangle geometry;

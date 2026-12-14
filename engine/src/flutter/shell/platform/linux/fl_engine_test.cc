@@ -72,6 +72,68 @@ TEST_F(FlEngineTest, NotifyDisplayUpdate) {
   EXPECT_TRUE(called);
 }
 
+// Checks frames are produced at the refresh rate of the display in use.
+TEST_F(FlEngineTest, VsyncUsesDisplayRefreshRate) {
+  FlutterEngineProcTable* embedder_api = fl_engine_get_embedder_api(engine);
+
+  VsyncCallback vsync_callback = nullptr;
+  embedder_api->Initialize = MOCK_ENGINE_PROC(
+      Initialize, ([&vsync_callback, initialize = embedder_api->Initialize](
+                       size_t version, const FlutterRendererConfig* config,
+                       const FlutterProjectArgs* args, void* user_data,
+                       FLUTTER_API_SYMBOL(FlutterEngine)* engine_out) {
+        vsync_callback = args->vsync_callback;
+        return initialize(version, config, args, user_data, engine_out);
+      }));
+
+  uint64_t now = 0;
+  embedder_api->GetCurrentTime =
+      MOCK_ENGINE_PROC(GetCurrentTime, ([&now]() { return now; }));
+
+  uint64_t start_time = 0;
+  uint64_t target_time = 0;
+  embedder_api->OnVsync = MOCK_ENGINE_PROC(
+      OnVsync, ([&start_time, &target_time](auto engine, intptr_t baton,
+                                            uint64_t frame_start_time_nanos,
+                                            uint64_t frame_target_time_nanos) {
+        EXPECT_EQ(baton, 42);
+        start_time = frame_start_time_nanos;
+        target_time = frame_target_time_nanos;
+        return kSuccess;
+      }));
+
+  StartEngine();
+  ASSERT_NE(vsync_callback, nullptr);
+
+  // 60Hz is used until the display is known.
+  vsync_callback(engine, 42);
+  EXPECT_EQ(start_time, 16666666u);
+  EXPECT_EQ(target_time, 2 * 16666666u);
+
+  FlutterEngineDisplay displays[2] = {
+      {.display_id = 1, .refresh_rate = 60.0},
+      {.display_id = 2, .refresh_rate = 143.97},
+  };
+  fl_engine_notify_display_update(engine, displays, 2);
+  fl_engine_send_window_metrics_event(engine, 2, 0, 800, 600, 800, 600, 1.0);
+
+  // A request during a frame is for the next refresh, never the current one.
+  constexpr uint64_t kInterval = 6945891;
+  for (uint64_t time : {10 * kInterval, 11 * kInterval - 1}) {
+    now = time;
+    vsync_callback(engine, 42);
+    EXPECT_EQ(start_time, 11 * kInterval);
+    EXPECT_EQ(target_time, 12 * kInterval);
+  }
+
+  // The display changes mode.
+  displays[1].refresh_rate = 120.0;
+  fl_engine_notify_display_update(engine, displays, 2);
+  vsync_callback(engine, 42);
+  EXPECT_GT(start_time, now);
+  EXPECT_EQ(target_time - start_time, 8333333u);
+}
+
 // Checks asking the engine to render a frame works.
 TEST_F(FlEngineTest, ScheduleFrame) {
   StartEngine();

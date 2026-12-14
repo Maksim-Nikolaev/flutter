@@ -5,8 +5,10 @@
 #include "flutter/shell/platform/linux/public/flutter_linux/fl_engine.h"
 
 #include <epoxy/egl.h>
+#include <gdk/gdkwayland.h>
 #include <gmodule.h>
 
+#include <cmath>
 #include <cstring>
 
 #include "flutter/common/constants.h"
@@ -35,6 +37,9 @@ static constexpr size_t kPlatformTaskRunnerIdentifier = 1;
 // differentiate the actual device (mouse v.s. trackpad)
 static constexpr int32_t kMousePointerDeviceId = 0;
 static constexpr int32_t kPointerPanZoomDeviceId = 1;
+
+// Refresh rate in millihertz to use if the display doesn't report one.
+static constexpr int kDefaultRefreshRate = 60000;
 
 struct _FlEngine {
   GObject parent_instance;
@@ -107,6 +112,16 @@ struct _FlEngine {
   // engine threads and GTK.
   GMutex renderables_mutex;
 
+  // Refresh rates in millihertz by display ID.
+  GHashTable* refresh_rates_by_display_id;
+
+  // Display the last window metrics were for.
+  FlutterEngineDisplayId display_id;
+
+  // Rate to produce frames at in millihertz. Accessed atomically, as the engine
+  // can request frames from the UI thread.
+  gint refresh_rate;
+
   // Function to call when a platform message is received.
   FlEnginePlatformMessageHandler platform_message_handler;
   gpointer platform_message_handler_data;
@@ -173,6 +188,27 @@ static void parse_locale(const gchar* locale,
   if (language != nullptr) {
     *language = l;
   }
+}
+
+// Use the refresh rate of the display the last window metrics were for.
+static void update_refresh_rate(FlEngine* self) {
+  int refresh_rate = GPOINTER_TO_INT(g_hash_table_lookup(
+      self->refresh_rates_by_display_id, GINT_TO_POINTER(self->display_id)));
+  g_atomic_int_set(&self->refresh_rate,
+                   refresh_rate > 0 ? refresh_rate : kDefaultRefreshRate);
+}
+
+// Called by the engine to request when to start the next frame.
+static void fl_engine_vsync_cb(void* user_data, intptr_t baton) {
+  FlEngine* self = FL_ENGINE(user_data);
+
+  // GDK doesn't report when the display refreshes, so only the rate is matched.
+  uint64_t interval =
+      G_GUINT64_CONSTANT(1000000000000) / g_atomic_int_get(&self->refresh_rate);
+  uint64_t now = self->embedder_api.GetCurrentTime();
+  uint64_t start_time = now - now % interval + interval;
+  self->embedder_api.OnVsync(self->engine, baton, start_time,
+                             start_time + interval);
 }
 
 /// Stores a weak reference to the renderable with the given ID.
@@ -633,6 +669,7 @@ static void fl_engine_dispose(GObject* object) {
     g_clear_pointer(&self->renderables_by_view_id, g_hash_table_unref);
   }
   g_mutex_clear(&self->renderables_mutex);
+  g_clear_pointer(&self->refresh_rates_by_display_id, g_hash_table_unref);
 
   if (self->platform_message_handler_destroy_notify) {
     self->platform_message_handler_destroy_notify(
@@ -687,6 +724,10 @@ static void fl_engine_init(FlEngine* self) {
         g_weak_ref_clear(ref);
         free(ref);
       });
+
+  self->refresh_rates_by_display_id =
+      g_hash_table_new(g_direct_hash, g_direct_equal);
+  self->refresh_rate = kDefaultRefreshRate;
 
   self->texture_registrar = fl_texture_registrar_new(self);
 }
@@ -891,6 +932,12 @@ gboolean fl_engine_start(FlEngine* self, GError** error) {
       reinterpret_cast<const char* const*>(dart_entrypoint_args);
   args.engine_id = reinterpret_cast<int64_t>(self);
 
+  // The other renderers draw using GTK, which only redraws at 60Hz.
+  if (self->renderer_type == kOpenGL &&
+      GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default())) {
+    args.vsync_callback = fl_engine_vsync_cb;
+  }
+
   FlutterCompositor compositor = {};
   compositor.struct_size = sizeof(FlutterCompositor);
   compositor.user_data = self;
@@ -965,6 +1012,14 @@ void fl_engine_notify_display_update(FlEngine* self,
   if (result != kSuccess) {
     g_warning("Failed to notify display update to Flutter engine: %d", result);
   }
+
+  for (size_t i = 0; i < displays_length; i++) {
+    g_hash_table_insert(
+        self->refresh_rates_by_display_id,
+        GINT_TO_POINTER(displays[i].display_id),
+        GINT_TO_POINTER(lround(displays[i].refresh_rate * 1000)));
+  }
+  update_refresh_rate(self);
 }
 
 void fl_engine_set_implicit_view(FlEngine* self, FlRenderable* renderable) {
@@ -1218,6 +1273,9 @@ void fl_engine_send_window_metrics_event(FlEngine* self,
   if (self->engine == nullptr) {
     return;
   }
+
+  self->display_id = display_id;
+  update_refresh_rate(self);
 
   FlutterWindowMetricsEvent event = {};
   event.struct_size = sizeof(FlutterWindowMetricsEvent);

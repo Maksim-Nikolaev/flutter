@@ -118,7 +118,9 @@ int gdk_display_get_n_monitors(GdkDisplay* display) {
 
 GdkMonitor* gdk_display_get_monitor(GdkDisplay* display, int n) {
   check_thread();
-  return GDK_MONITOR(g_object_new(gdk_monitor_get_type(), nullptr));
+  static GdkMonitor* monitor =
+      GDK_MONITOR(g_object_new(gdk_monitor_get_type(), nullptr));
+  return monitor;
 }
 
 GdkMonitor* gdk_display_get_monitor_at_window(GdkDisplay* display,
